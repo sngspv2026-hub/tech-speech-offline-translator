@@ -102,12 +102,24 @@ class SafePhotoOcrEngine @Inject constructor() {
         val rusFile = File(tessdataDir, "rus.traineddata")
 
         if (!rusFile.exists() || rusFile.length() < 100_000L) {
-            // Download lightweight fast Russian Cyrillic OCR model (~4 MB) once and cache permanently offline
-            val downloaded = downloadFile(
-                url = "https://github.com/tesseract-ocr/tessdata_fast/raw/main/rus.traineddata",
-                target = rusFile
-            )
-            if (!downloaded) return null
+            // Priority 1: Extract rus.traineddata bundled directly inside APK assets (100% offline out-of-the-box!)
+            val copiedFromAssets = runCatching {
+                context.assets.open("tessdata/rus.traineddata").use { input ->
+                    rusFile.outputStream().buffered().use { out ->
+                        input.copyTo(out)
+                    }
+                }
+                rusFile.exists() && rusFile.length() >= 100_000L
+            }.getOrDefault(false)
+
+            // Priority 2: Fallback download if running a build without bundled asset
+            if (!copiedFromAssets) {
+                val downloaded = downloadFile(
+                    url = "https://github.com/tesseract-ocr/tessdata_fast/raw/main/rus.traineddata",
+                    target = rusFile
+                )
+                if (!downloaded) return null
+            }
         }
 
         val tess = TessBaseAPI()

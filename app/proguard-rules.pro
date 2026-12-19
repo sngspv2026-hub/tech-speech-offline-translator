@@ -15,11 +15,16 @@
     kotlinx.serialization.KSerializer serializer(...);
 }
 
-# CRITICAL FOR RELEASE BUILDS: Preserve Firebase/ML Kit ComponentRegistrars loaded via Manifest reflection!
--keep class com.google.firebase.components.** { *; }
--keep class * implements com.google.firebase.components.ComponentRegistrar { *; }
+# CRITICAL FOR RELEASE BUILDS: Preserve Firebase & Google ML Kit dynamic registrars and native JNI!
+-keep class com.google.firebase.** { *; }
+-dontwarn com.google.firebase.**
+-keep class * implements com.google.firebase.components.ComponentRegistrar {
+    public <init>();
+    *;
+}
 -keep class com.google.mlkit.** { *; }
 -keep class com.google.android.gms.** { *; }
+-keep class com.google.android.gms.internal.mlkit_translate.** { *; }
 -keep class com.google.android.libraries.vision.** { *; }
 -keep class com.google.android.odml.** { *; }
 -keep class com.google.barhopper.** { *; }
@@ -27,6 +32,13 @@
 -dontwarn com.google.android.gms.**
 -dontwarn com.google.android.libraries.vision.**
 -dontwarn javax.annotation.**
+
+# Vosk Android Offline ASR + JNA Native Bindings
+-keep class org.vosk.** { *; }
+-keep class com.sun.jna.** { *; }
+-keep class * implements com.sun.jna.** { *; }
+-dontwarn org.vosk.**
+-dontwarn com.sun.jna.**
 
 # Tesseract4Android Native JNI OCR
 -keep class com.googlecode.tesseract.** { *; }

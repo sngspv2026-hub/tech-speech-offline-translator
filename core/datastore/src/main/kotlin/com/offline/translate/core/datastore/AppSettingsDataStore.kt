@@ -41,6 +41,7 @@ data class UserSettings(
     val ttsSpeechRate: Float = 1.0f,
     val ttsEnginePreference: TtsEnginePreference = TtsEnginePreference.ANDROID_SYSTEM_OFFLINE,
     val themeMode: AppThemeMode = AppThemeMode.SYSTEM,
+    val forceOfflineOnly: Boolean = false,
     val devMockMode: Boolean = false,
     val onboardingCompleted: Boolean = true,
     val catalogUrl: String = "https://dl.google.com/mlkit/translate/",
@@ -70,6 +71,7 @@ class AppSettingsDataStore @Inject constructor(
         val TTS_SPEECH_RATE = floatPreferencesKey("tts_speech_rate")
         val TTS_ENGINE = stringPreferencesKey("tts_engine")
         val THEME_MODE = stringPreferencesKey("theme_mode")
+        val FORCE_OFFLINE_ONLY = booleanPreferencesKey("force_offline_only")
         val DEV_MOCK_MODE = booleanPreferencesKey("dev_mock_mode")
         val ONBOARDING_DONE = booleanPreferencesKey("onboarding_done")
         val CATALOG_URL = stringPreferencesKey("catalog_url")
@@ -96,6 +98,7 @@ class AppSettingsDataStore @Inject constructor(
             themeMode = prefs[Keys.THEME_MODE]?.let {
                 runCatching { AppThemeMode.valueOf(it) }.getOrNull()
             } ?: AppThemeMode.SYSTEM,
+            forceOfflineOnly = prefs[Keys.FORCE_OFFLINE_ONLY] ?: false,
             devMockMode = prefs[Keys.DEV_MOCK_MODE] ?: false,
             onboardingCompleted = prefs[Keys.ONBOARDING_DONE] ?: true,
             catalogUrl = prefs[Keys.CATALOG_URL] ?: "https://dl.google.com/mlkit/translate/",
@@ -166,6 +169,10 @@ class AppSettingsDataStore @Inject constructor(
 
     suspend fun setThemeMode(mode: AppThemeMode) {
         context.dataStore.edit { it[Keys.THEME_MODE] = mode.name }
+    }
+
+    suspend fun setForceOfflineOnly(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.FORCE_OFFLINE_ONLY] = enabled }
     }
 
     suspend fun setDevMockMode(enabled: Boolean) {

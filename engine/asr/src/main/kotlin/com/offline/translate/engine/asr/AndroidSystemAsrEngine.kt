@@ -35,7 +35,8 @@ import javax.inject.Singleton
  */
 @Singleton
 class AndroidSystemAsrEngine @Inject constructor(
-    @ApplicationContext private val context: Context
+    @ApplicationContext private val context: Context,
+    private val voskOfflineAsrManager: VoskOfflineAsrManager
 ) : AsrEngine {
 
     override val engineId: String = "android_system_speech_recognizer"
@@ -57,6 +58,7 @@ class AndroidSystemAsrEngine @Inject constructor(
     private var streamStartMs: Long = 0L
     private var lastPartialText: String = ""
     private var lastRmsDb: Float = -45f
+    private var usingVoskOffline: Boolean = false
 
     override suspend fun loadModel(
         languageCode: String,
@@ -75,6 +77,21 @@ class AndroidSystemAsrEngine @Inject constructor(
         streamStartMs = System.currentTimeMillis()
         lastPartialText = ""
         agreementPolicy.reset()
+
+        // Priority 1: Use TRUE 100% Offline Vosk Streaming ASR whenever the language model is installed!
+        if (voskOfflineAsrManager.isModelInstalled(activeLanguageCode)) {
+            destroyRecognizerOnMain()
+            usingVoskOffline = true
+            SafeLogger.i("AndroidSystemAsr", "Starting 100% OFFLINE Vosk ASR for $activeLanguageCode")
+            voskOfflineAsrManager.startOfflineRecognition(
+                languageCode = activeLanguageCode,
+                segmentId = currentSegmentId
+            ) { event ->
+                _events.emit(event)
+            }
+            return@withContext
+        }
+        usingVoskOffline = false
 
         if (!SpeechRecognizer.isRecognitionAvailable(context)) {
             _events.tryEmit(
@@ -206,6 +223,7 @@ class AndroidSystemAsrEngine @Inject constructor(
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, bcp47)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, bcp47)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
         }
 
@@ -215,6 +233,11 @@ class AndroidSystemAsrEngine @Inject constructor(
     override suspend fun feedPcm16(samples: ShortArray, sampleRateHz: Int) = Unit
 
     override suspend fun finishStream(): SpeechRecognitionEvent? = withContext(Dispatchers.Main) {
+        if (usingVoskOffline) {
+            voskOfflineAsrManager.stopOfflineRecognition()
+            usingVoskOffline = false
+            return@withContext null
+        }
         runCatching { speechRecognizer?.stopListening() }
         if (lastPartialText.isNotBlank()) {
             val split = agreementPolicy.update(lastPartialText, isFinal = true)
@@ -236,6 +259,7 @@ class AndroidSystemAsrEngine @Inject constructor(
     }
 
     override suspend fun unload() = withContext(Dispatchers.Main) {
+        voskOfflineAsrManager.stopOfflineRecognition()
         destroyRecognizerOnMain()
     }
 
@@ -252,7 +276,7 @@ class AndroidSystemAsrEngine @Inject constructor(
         SpeechRecognizer.ERROR_CLIENT -> "Распознавание остановлено."
         SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Отсутствует разрешение на запись звука (RECORD_AUDIO). Разрешите доступ к микрофону."
         SpeechRecognizer.ERROR_NETWORK,
-        SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Ошибка сети при распознавании речи. Проверьте интернет или скачайте офлайн-пакет речи в настройках Android."
+        SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Нет интернета для системного распознавания. Скачайте офлайн-голос Vosk ($activeLanguageCode) в ⚙ Настройки → Центр офлайн-моделей."
         SpeechRecognizer.ERROR_NO_MATCH -> "Речь не распознана. Говорите чётче или ближе к микрофону."
         SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Служба распознавания речи занята. Подождите секунду и попробуйте снова."
         SpeechRecognizer.ERROR_SERVER -> "Сервер распознавания речи временно недоступен."

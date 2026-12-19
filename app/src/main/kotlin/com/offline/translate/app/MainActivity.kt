@@ -6,6 +6,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.padding
@@ -14,6 +15,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Book
+import androidx.compose.material.icons.filled.CloudDone
+import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.DocumentScanner
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Layers
@@ -21,6 +24,7 @@ import androidx.compose.material.icons.filled.People
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -54,6 +58,7 @@ import com.offline.translate.core.designsystem.TechTranslatorTheme
 import com.offline.translate.engine.api.HardwareBenchmarkRunner
 import com.offline.translate.engine.api.StreamingTranslationPipeline
 import com.offline.translate.engine.asr.AndroidSystemAsrEngine
+import com.offline.translate.engine.mt.OfflineNeuralTranslationEngine
 import com.offline.translate.feature.conversation.ConversationRoute
 import com.offline.translate.feature.glossary.GlossaryRoute
 import com.offline.translate.feature.history.HistoryRoute
@@ -80,17 +85,11 @@ enum class BottomNavDestination(
 @AndroidEntryPoint
 class MainActivity : ComponentActivity() {
 
-    @Inject
-    lateinit var settingsDataStore: AppSettingsDataStore
-
-    @Inject
-    lateinit var benchmarkRunner: HardwareBenchmarkRunner
-
-    @Inject
-    lateinit var pipeline: StreamingTranslationPipeline
-
-    @Inject
-    lateinit var realAsrEngine: AndroidSystemAsrEngine
+    @Inject lateinit var settingsDataStore: AppSettingsDataStore
+    @Inject lateinit var benchmarkRunner: HardwareBenchmarkRunner
+    @Inject lateinit var pipeline: StreamingTranslationPipeline
+    @Inject lateinit var realAsrEngine: AndroidSystemAsrEngine
+    @Inject lateinit var directMtEngine: OfflineNeuralTranslationEngine
 
     private var isPttKeyHeld = false
 
@@ -100,6 +99,15 @@ class MainActivity : ComponentActivity() {
             val settings by settingsDataStore.settingsFlow.collectAsStateWithLifecycle(
                 initialValue = com.offline.translate.core.datastore.UserSettings()
             )
+            val downloadedOfflineLangs by directMtEngine.downloadedOfflineLangs.collectAsStateWithLifecycle()
+
+            LaunchedEffect(Unit) {
+                directMtEngine.refreshDownloadedOfflineStatus()
+            }
+
+            LaunchedEffect(settings.forceOfflineOnly) {
+                directMtEngine.forceOfflineOnly = settings.forceOfflineOnly
+            }
 
             LaunchedEffect(settings.benchmarkResult) {
                 if (settings.benchmarkResult == null) {
@@ -114,8 +122,10 @@ class MainActivity : ComponentActivity() {
                 AppThemeMode.SYSTEM -> androidx.compose.foundation.isSystemInDarkTheme()
             }
 
+            val isOfflineReady = downloadedOfflineLangs.contains("ru") && downloadedOfflineLangs.contains("tr")
+
             TechTranslatorTheme(darkTheme = darkTheme) {
-                MainTranslatorScaffold()
+                MainTranslatorScaffold(isOfflineReady = isOfflineReady)
             }
         }
     }
@@ -160,10 +170,18 @@ class MainActivity : ComponentActivity() {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun MainTranslatorScaffold() {
+private fun MainTranslatorScaffold(isOfflineReady: Boolean) {
     val navController = rememberNavController()
     val navBackStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = navBackStackEntry?.destination?.route ?: BottomNavDestination.LIVE.route
+
+    fun navigateSingle(route: String) {
+        navController.navigate(route) {
+            popUpTo(navController.graph.findStartDestination().id) { saveState = true }
+            launchSingleTop = true
+            restoreState = true
+        }
+    }
 
     Scaffold(
         topBar = {
@@ -172,7 +190,7 @@ private fun MainTranslatorScaffold() {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Box(
                             modifier = Modifier
-                                .size(34.dp)
+                                .size(32.dp)
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(MaterialTheme.colorScheme.primaryContainer),
                             contentAlignment = Alignment.Center
@@ -181,12 +199,12 @@ private fun MainTranslatorScaffold() {
                                 imageVector = Icons.Default.Translate,
                                 contentDescription = null,
                                 tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                                modifier = Modifier.size(20.dp)
+                                modifier = Modifier.size(18.dp)
                             )
                         }
-                        Spacer(modifier = Modifier.width(10.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = stringResource(R.string.app_name),
+                            text = "TechSpeech",
                             style = MaterialTheme.typography.titleLarge,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
@@ -194,30 +212,33 @@ private fun MainTranslatorScaffold() {
                     }
                 },
                 actions = {
-                    IconButton(
-                        onClick = {
-                            navController.navigate("history") {
-                                popUpTo(navController.graph.findStartDestination().id) { saveState = true }
-                                launchSingleTop = true
-                                restoreState = true
-                            }
-                        }
+                    // Live 1-tap Offline Readiness Pill -> jumps straight to Offline Models Center
+                    FilledTonalButton(
+                        onClick = { navigateSingle("settings") },
+                        shape = RoundedCornerShape(20.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                     ) {
+                        Icon(
+                            imageVector = if (isOfflineReady) Icons.Default.CloudDone else Icons.Default.CloudDownload,
+                            contentDescription = null,
+                            tint = if (isOfflineReady) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = if (isOfflineReady) "Офлайн ✓" else "Офлайн ↓",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    IconButton(onClick = { navigateSingle("history") }) {
                         Icon(
                             imageVector = Icons.Default.History,
                             contentDescription = stringResource(R.string.nav_history),
                             tint = if (currentRoute == "history") MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
                         )
                     }
-                    IconButton(
-                        onClick = {
-                            navController.navigate("settings") {
-                                popUpTo(navController.graph.findStartDestination().id) { saveState = true }
-                                launchSingleTop = true
-                                restoreState = true
-                            }
-                        }
-                    ) {
+                    IconButton(onClick = { navigateSingle("settings") }) {
                         Icon(
                             imageVector = Icons.Default.Settings,
                             contentDescription = stringResource(R.string.nav_settings),
@@ -235,15 +256,7 @@ private fun MainTranslatorScaffold() {
                 BottomNavDestination.entries.forEach { dest ->
                     NavigationBarItem(
                         selected = currentRoute == dest.route,
-                        onClick = {
-                            navController.navigate(dest.route) {
-                                popUpTo(navController.graph.findStartDestination().id) {
-                                    saveState = true
-                                }
-                                launchSingleTop = true
-                                restoreState = true
-                            }
-                        },
+                        onClick = { navigateSingle(dest.route) },
                         icon = { Icon(dest.icon, contentDescription = stringResource(dest.labelResId)) },
                         label = {
                             Text(

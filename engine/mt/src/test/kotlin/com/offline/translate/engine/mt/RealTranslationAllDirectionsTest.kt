@@ -78,6 +78,31 @@ class RealTranslationAllDirectionsTest {
     }
 
     @Test
+    fun `forceOfflineOnly completely blocks network fallback and translates embedded phrases offline`() = runTest {
+        engine.allowNetworkFallback = true
+        engine.forceOfflineOnly = true
+        val offlinePhrase = engine.translate(
+            text = "доброе утро, спасибо",
+            pair = LanguagePair(Language.RUSSIAN, Language.TURKISH),
+            domainId = TechnicalDomain.GENERAL_TECH.id,
+            profile = QualityProfile.BALANCED
+        )
+        assertNull("Embedded offline phrase must succeed when forceOfflineOnly=true", offlinePhrase.errorMessage)
+        assertTrue(offlinePhrase.translatedText.lowercase().contains("günaydın"))
+        assertTrue(offlinePhrase.translatedText.lowercase().contains("teşekkür ederim"))
+
+        val unknownOffline = engine.translate(
+            text = "Необычное длинное предложение вне базового словаря без сети.",
+            pair = LanguagePair(Language.RUSSIAN, Language.ENGLISH),
+            domainId = TechnicalDomain.GENERAL_TECH.id,
+            profile = QualityProfile.BALANCED
+        )
+        assertNotNull("Unknown sentence with forceOfflineOnly=true must never call network and must explain missing ML Kit model", unknownOffline.errorMessage)
+        assertTrue(unknownOffline.errorMessage!!.contains("Только офлайн"))
+        engine.forceOfflineOnly = false
+    }
+
+    @Test
     fun `embedded offline trilingual lexicon translates all 6 directions without internet`() = runTest {
         engine.allowNetworkFallback = false
         val directions = listOf(

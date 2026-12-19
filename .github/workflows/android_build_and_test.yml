@@ -27,6 +27,12 @@ jobs:
         with:
           python-version: '3.11'
 
+      - name: Bundle Offline Tesseract Russian OCR Model (tessdata_fast rus.traineddata)
+        run: |
+          mkdir -p app/src/main/assets/tessdata
+          curl -fSL "https://github.com/tesseract-ocr/tessdata_fast/raw/main/rus.traineddata" -o app/src/main/assets/tessdata/rus.traineddata
+          ls -lh app/src/main/assets/tessdata/rus.traineddata
+
       - name: Run Structural, Security & Technical Phrase Tests
         run: |
           python scripts/verify_project_integrity.py

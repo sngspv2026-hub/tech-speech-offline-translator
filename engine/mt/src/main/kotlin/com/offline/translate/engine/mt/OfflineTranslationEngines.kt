@@ -5,6 +5,7 @@ import com.google.mlkit.common.model.RemoteModelManager
 import com.google.mlkit.nl.translate.TranslateLanguage
 import com.google.mlkit.nl.translate.TranslateRemoteModel
 import com.google.mlkit.nl.translate.Translation
+import com.google.mlkit.nl.translate.Translator
 import com.google.mlkit.nl.translate.TranslatorOptions
 import com.offline.translate.core.common.SafeLogger
 import com.offline.translate.core.model.ComputeBackend
@@ -22,6 +23,9 @@ import dagger.Module
 import dagger.hilt.InstallIn
 import dagger.hilt.components.SingletonComponent
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -34,6 +38,7 @@ import java.io.File
 import java.net.URLEncoder
 import java.util.Collections
 import java.util.LinkedHashMap
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -46,21 +51,32 @@ interface MultilingualMtEngine : TranslationEngine {
     val isCommercialUseAllowed: Boolean
 }
 
+data class OfflineSelfTestRow(
+    val directionLabel: String,
+    val inputText: String,
+    val translatedText: String,
+    val latencyMs: Long,
+    val passed: Boolean,
+    val error: String? = null
+)
+
 /**
- * Production 3-Tier Hybrid Neural Translation Engine supporting RU, EN, TR + Auto-Detection:
- * - Tier 1 (Primary Offline): Google ML Kit On-Device Neural Translation (`com.google.mlkit:translate`)
- *   for 100% offline NMT across all 6 directions (RU<->EN<->TR) once models are cached on device.
- * - Tier 2 (Instant Online): Multi-Endpoint HTTPS NMT (`translate.googleapis.com` + `api.mymemory.translated.net`)
- *   with paragraph/sentence chunking, UTF-8 handling (Cyrillic + Turkish ç, ğ, ı, İ, ö, ş, ü), and LRU cache.
- * - Tier 3 (Offline Lexicon): Embedded trilingual lexicon + Technical Glossary (`DefaultGlossaryTermAdapter`)
- *   with honest, explicit diagnostic error reporting if offline without downloaded ML Kit models.
+ * Production Offline-First Neural Translation Engine supporting all 6 directions (RU / EN / TR + Auto-Detection):
+ * - Tier 1 (Primary Offline NMT): Google ML Kit On-Device Translation (`com.google.mlkit:translate`).
+ *   CRITICAL FIX in v4.0.0: English (`en`) is ML Kit's built-in pivot base, so readiness checks and
+ *   downloads strictly target the non-English bidirectional models (`ru` and `tr`) via the official
+ *   `Translator.downloadModelIfNeeded()` API — fixing the v3.0.0 bug where checking `isModelDownloaded(en)`
+ *   falsely rejected offline translation!
+ * - Tier 2 (Offline Built-in Lexicon): Expanded 140+ trilingual phrase & engineering dictionary for zero-download fallback.
+ * - Tier 3 (Optional Online NMT): Multi-endpoint HTTPS NMT used ONLY when `forceOfflineOnly == false`
+ *   and ML Kit On-Device weights are not yet cached on the phone.
  */
 @Singleton
 class OfflineNeuralTranslationEngine @Inject constructor(
     private val termAdapter: TermAdapter
 ) : TranslationEngine {
 
-    override val engineId: String = "hybrid_mlkit_nmt_engine"
+    override val engineId: String = "offline_first_mlkit_nmt"
     override val supportedRouting: RoutingMode = RoutingMode.DIRECT
 
     private val json = Json { ignoreUnknownKeys = true }
@@ -72,14 +88,23 @@ class OfflineNeuralTranslationEngine @Inject constructor(
         .retryOnConnectionFailure(true)
         .build()
 
+    // Reuse initialized ML Kit Translator clients per pair for ~30-60 ms on-device latency
+    private val activeTranslators = ConcurrentHashMap<String, Translator>()
+
     private val translationCache: MutableMap<String, String> = Collections.synchronizedMap(
         object : LinkedHashMap<String, String>(256, 0.75f, true) {
             override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean = size > 256
         }
     )
 
+    private val _downloadedOfflineLangs = MutableStateFlow<Set<String>>(emptySet())
+    val downloadedOfflineLangs: StateFlow<Set<String>> = _downloadedOfflineLangs.asStateFlow()
+
     @Volatile
     var allowNetworkFallback: Boolean = true
+
+    @Volatile
+    var forceOfflineOnly: Boolean = false
 
     override suspend fun loadPair(
         pair: LanguagePair,
@@ -88,11 +113,7 @@ class OfflineNeuralTranslationEngine @Inject constructor(
         backend: ComputeBackend,
         cpuThreads: Int
     ) {
-        // Trigger non-blocking background pre-download of ML Kit On-Device models over any network
-        runCatching {
-            val src = if (pair.source.isAuto) "ru" else pair.source.code
-            triggerMlKitBackgroundDownload(src, pair.target.code)
-        }
+        refreshDownloadedOfflineStatus()
     }
 
     override suspend fun translate(
@@ -128,7 +149,7 @@ class OfflineNeuralTranslationEngine @Inject constructor(
                 translatedText = trimmedInput,
                 detectedSourceLanguage = detectedLang,
                 routingUsed = RoutingMode.DIRECT,
-                engineBackendName = "Identity (${detectedLang.uppercase()})",
+                engineBackendName = "Офлайн (${detectedLang.uppercase()})",
                 latencyMs = 1L
             )
         }
@@ -169,12 +190,12 @@ class OfflineNeuralTranslationEngine @Inject constructor(
                 routingUsed = RoutingMode.DIRECT,
                 appliedTerms = preprocessed.appliedTerms,
                 preservedTokens = preprocessed.preservedTokens,
-                engineBackendName = "Кэш NMT",
+                engineBackendName = "Офлайн кэш NMT",
                 latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
             )
         }
 
-        // Tier 1: Google ML Kit On-Device Offline NMT (works 100% offline in Airplane Mode once downloaded!)
+        // Tier 1: Google ML Kit On-Device Offline NMT (100% offline in Airplane Mode!)
         val (mlKitTranslated, mlKitDiagnostic) = tryTranslateWithMlKitOnDevice(
             text = preparedText,
             sourceLang = detectedLang,
@@ -189,18 +210,18 @@ class OfflineNeuralTranslationEngine @Inject constructor(
                 routingUsed = RoutingMode.DIRECT,
                 appliedTerms = preprocessed.appliedTerms,
                 preservedTokens = preprocessed.preservedTokens,
-                engineBackendName = "ML Kit On-Device (Офлайн)",
+                engineBackendName = "Офлайн NMT (ML Kit)",
                 latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
             )
         }
 
-        // Tier 3 fast-path: Embedded Offline Lexicon when coverage >= 92%
+        // Tier 2: Embedded Offline Lexicon (works immediately out of the box with zero downloads)
         val (offlineText, offlineCoverage) = EmbeddedOfflineLexicon.translateOffline(
             text = preparedText,
             sourceLang = detectedLang,
             targetLang = effectiveTargetLang
         )
-        if (offlineCoverage >= 0.92f) {
+        if (offlineCoverage >= 0.88f) {
             translationCache[cacheKey] = offlineText
             val finalRestored = termAdapter.postprocess(offlineText, preprocessed, effectiveTargetLang)
             return@withContext TranslationEngineOutput(
@@ -209,14 +230,14 @@ class OfflineNeuralTranslationEngine @Inject constructor(
                 routingUsed = RoutingMode.DIRECT,
                 appliedTerms = preprocessed.appliedTerms,
                 preservedTokens = preprocessed.preservedTokens,
-                engineBackendName = "Встроенный офлайн-словарь",
+                engineBackendName = "Офлайн словарь",
                 latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
             )
         }
 
-        // Tier 2: Live Multi-Endpoint HTTPS NMT (while offline ML Kit models are not yet downloaded)
+        // Tier 3: Live HTTPS NMT fallback (ONLY if forceOfflineOnly == false and allowNetworkFallback == true)
         var networkErrorDetail: String? = null
-        if (allowNetworkFallback) {
+        if (!forceOfflineOnly && allowNetworkFallback) {
             val httpsResult = tryTranslateMultiParagraphHttps(preparedText, detectedLang, effectiveTargetLang)
             if (httpsResult.isSuccess) {
                 val translatedMiddle = httpsResult.getOrThrow()
@@ -236,14 +257,15 @@ class OfflineNeuralTranslationEngine @Inject constructor(
             }
         }
 
+        // Honest error diagnostic when offline without downloaded ML Kit weights
         val bestEffortOffline = termAdapter.postprocess(offlineText, preprocessed, effectiveTargetLang)
-        val diagnosticError = if (offlineCoverage > 0.45f) {
+        val diagnosticError = if (offlineCoverage > 0.50f) {
             null
         } else {
-            val mlNote = mlKitDiagnostic ?: "офлайн-модели не загружены"
-            "Офлайн-перевод (${detectedLang.uppercase()}→${effectiveTargetLang.uppercase()}) недоступен: " +
-                "$mlNote; сеть недоступна (${networkErrorDetail ?: "offline"}). " +
-                "Откройте Настройки → «Скачать офлайн-модели RU + EN + TR» при включённом интернете."
+            val mlNote = mlKitDiagnostic ?: "офлайн-модели ML Kit не скачаны"
+            val netNote = if (forceOfflineOnly) "включён режим «Только офлайн»" else "нет сети (${networkErrorDetail ?: "offline"})"
+            "Офлайн-перевод (${detectedLang.uppercase()}→${effectiveTargetLang.uppercase()}) требует загрузки модели: " +
+                "$mlNote ($netNote). Откройте ⚙ Настройки → «Центр офлайн-моделей» и скачайте модели RU и TR (~60 МБ один раз)."
         }
 
         return@withContext TranslationEngineOutput(
@@ -252,13 +274,18 @@ class OfflineNeuralTranslationEngine @Inject constructor(
             routingUsed = RoutingMode.DIRECT,
             appliedTerms = preprocessed.appliedTerms,
             preservedTokens = preprocessed.preservedTokens,
-            engineBackendName = "Offline Fallback",
+            engineBackendName = "Офлайн словарь (частичный)",
             errorMessage = diagnosticError,
             latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
         )
     }
 
-    override suspend fun unload() = Unit
+    override suspend fun unload() {
+        for (translator in activeTranslators.values) {
+            runCatching { translator.close() }
+        }
+        activeTranslators.clear()
+    }
 
     fun detectLanguageLocal(text: String): String {
         val cyrillicCount = text.count { it in 'а'..'я' || it in 'А'..'Я' || it == 'ё' || it == 'Ё' }
@@ -287,44 +314,57 @@ class OfflineNeuralTranslationEngine @Inject constructor(
     }
 
     /**
-     * Queries Google ML Kit RemoteModelManager for the REAL set of models currently cached on disk.
+     * Queries Google ML Kit RemoteModelManager for the REAL downloaded languages (`ru`, `tr`).
+     * Note: English (`en`) is ML Kit's built-in base pivot and is automatically ready whenever `ru` or `tr` is downloaded!
      */
-    suspend fun getDownloadedMlKitLanguages(): Set<String> = withContext(Dispatchers.IO) {
-        runCatching {
+    suspend fun refreshDownloadedOfflineStatus(): Set<String> = withContext(Dispatchers.IO) {
+        val ready = runCatching {
             val manager = RemoteModelManager.getInstance()
-            val models = manager.getDownloadedModels(TranslateRemoteModel::class.java).await()
-            models.map { it.language.lowercase() }.toSet()
+            val set = mutableSetOf<String>()
+            if (manager.isModelDownloaded(TranslateRemoteModel.Builder(TranslateLanguage.RUSSIAN).build()).await()) {
+                set.add("ru")
+            }
+            if (manager.isModelDownloaded(TranslateRemoteModel.Builder(TranslateLanguage.TURKISH).build()).await()) {
+                set.add("tr")
+            }
+            if (set.isNotEmpty()) {
+                // English pivot is always available offline alongside RU and/or TR in ML Kit
+                set.add("en")
+            }
+            set.toSet()
         }.getOrDefault(emptySet())
+        _downloadedOfflineLangs.value = ready
+        ready
     }
 
+    suspend fun getDownloadedMlKitLanguages(): Set<String> = refreshDownloadedOfflineStatus()
+
     /**
-     * Explicitly downloads real Google ML Kit On-Device NMT weights for RU, EN, and TR over any connection (Wi-Fi or Mobile).
-     * Does NOT swallow errors: returns Failure with real exception message if download fails.
+     * Officially downloads ML Kit On-Device NMT bidirectional models (`ru<->en` and `tr<->en`, enabling all 6 pairs RU/EN/TR offline)
+     * via `Translator.downloadModelIfNeeded(DownloadConditions.Builder().build())` (works on Wi-Fi AND mobile data!).
      */
-    suspend fun downloadAllCoreOfflineModels(): Result<Set<String>> = withContext(Dispatchers.IO) {
+    suspend fun downloadAllCoreOfflineModels(
+        onProgressStep: ((String) -> Unit)? = null
+    ): Result<Set<String>> = withContext(Dispatchers.IO) {
         runCatching {
-            val manager = RemoteModelManager.getInstance()
-            val conditions = DownloadConditions.Builder().build() // Works on Wi-Fi AND 4G/5G mobile data
-            val targetLangs = listOf(
-                TranslateLanguage.RUSSIAN,
-                TranslateLanguage.ENGLISH,
-                TranslateLanguage.TURKISH
-            )
-            for (lang in targetLangs) {
-                val model = TranslateRemoteModel.Builder(lang).build()
-                val alreadyDownloaded = manager.isModelDownloaded(model).await()
-                if (!alreadyDownloaded) {
-                    SafeLogger.i("MLKitOffline", "Downloading ML Kit model for $lang ...")
-                    manager.download(model, conditions).await()
-                }
+            val conditions = DownloadConditions.Builder().build()
+
+            // Step 1: Download RU <-> EN bidirectional neural model (~30 MB)
+            onProgressStep?.invoke("Загрузка нейросети Русский ↔ Английский (~30 МБ)...")
+            val ruEnTranslator = getOrCreateTranslator(TranslateLanguage.RUSSIAN, TranslateLanguage.ENGLISH)
+            ruEnTranslator.downloadModelIfNeeded(conditions).await()
+
+            // Step 2: Download TR <-> EN bidirectional neural model (~30 MB) -> also unlocks RU <-> TR offline!
+            onProgressStep?.invoke("Загрузка нейросети Турецкий ↔ Английский (~30 МБ)...")
+            val trEnTranslator = getOrCreateTranslator(TranslateLanguage.TURKISH, TranslateLanguage.ENGLISH)
+            trEnTranslator.downloadModelIfNeeded(conditions).await()
+
+            // Verify both non-English models are genuinely present on disk
+            val confirmed = refreshDownloadedOfflineStatus()
+            require(confirmed.contains("ru") && confirmed.contains("tr")) {
+                "ML Kit сообщил об окончании, но модели не найдены на диске (найдены: ${confirmed.joinToString()})."
             }
-            val confirmed = manager.getDownloadedModels(TranslateRemoteModel::class.java)
-                .await()
-                .map { it.language.lowercase() }
-                .toSet()
-            require(confirmed.containsAll(setOf("ru", "en", "tr"))) {
-                "Загружены не все модели ML Kit (найдены: ${confirmed.joinToString()})."
-            }
+            onProgressStep?.invoke("Офлайн-модели RU + EN + TR готовы!")
             confirmed
         }
     }
@@ -332,22 +372,70 @@ class OfflineNeuralTranslationEngine @Inject constructor(
     suspend fun downloadOfflineMlKitModels(sourceLang: String, targetLang: String): Result<Unit> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val manager = RemoteModelManager.getInstance()
+                val mlSrc = toMlKitLanguage(sourceLang) ?: error("Неподдерживаемый язык ML Kit: $sourceLang")
+                val mlTgt = toMlKitLanguage(targetLang) ?: error("Неподдерживаемый язык ML Kit: $targetLang")
                 val conditions = DownloadConditions.Builder().build()
-                val langsToFetch = linkedSetOf(
-                    toMlKitLanguage(sourceLang) ?: error("Неподдерживаемый язык ML Kit: $sourceLang"),
-                    toMlKitLanguage(targetLang) ?: error("Неподдерживаемый язык ML Kit: $targetLang"),
-                    TranslateLanguage.ENGLISH // Always ensure EN pivot model is present for RU<->TR offline
-                )
-                for (lang in langsToFetch) {
-                    val model = TranslateRemoteModel.Builder(lang).build()
-                    if (!manager.isModelDownloaded(model).await()) {
-                        manager.download(model, conditions).await()
-                    }
-                }
+                val translator = getOrCreateTranslator(mlSrc, mlTgt)
+                translator.downloadModelIfNeeded(conditions).await()
+                refreshDownloadedOfflineStatus()
                 Unit
             }
         }
+
+    suspend fun deleteOfflineMlKitModels(): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            unload()
+            val manager = RemoteModelManager.getInstance()
+            for (lang in listOf(TranslateLanguage.RUSSIAN, TranslateLanguage.TURKISH)) {
+                val model = TranslateRemoteModel.Builder(lang).build()
+                if (manager.isModelDownloaded(model).await()) {
+                    manager.deleteDownloadedModel(model).await()
+                }
+            }
+            refreshDownloadedOfflineStatus()
+            Unit
+        }
+    }
+
+    /**
+     * Executes a genuine 100% OFFLINE self-test of all 6 directions (`RU<->EN<->TR`) directly through ML Kit On-Device,
+     * with ZERO network calls, so the user can immediately verify offline readiness on their phone!
+     */
+    suspend fun runOfflineSelfTest6Directions(): List<OfflineSelfTestRow> = withContext(Dispatchers.IO) {
+        val cases = listOf(
+            Triple("ru", "en", "Инженер проверил давление системы."),
+            Triple("ru", "tr", "Оборудование готово к работе."),
+            Triple("en", "ru", "The pressure sensor is working properly."),
+            Triple("en", "tr", "Please inspect the power generator."),
+            Triple("tr", "ru", "Mühendis elektrik panosunu kontrol etti."),
+            Triple("tr", "en", "All safety tests are complete.")
+        )
+        cases.map { (src, tgt, input) ->
+            val t0 = System.currentTimeMillis()
+            val (translated, err) = tryTranslateWithMlKitOnDevice(input, src, tgt)
+            val dt = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
+            val ok = !translated.isNullOrBlank() && err == null && !translated.equals(input, ignoreCase = true)
+            OfflineSelfTestRow(
+                directionLabel = "${src.uppercase()} → ${tgt.uppercase()}",
+                inputText = input,
+                translatedText = translated.orEmpty(),
+                latencyMs = dt,
+                passed = ok,
+                error = err
+            )
+        }
+    }
+
+    private fun getOrCreateTranslator(mlSrc: String, mlTgt: String): Translator {
+        val key = "$mlSrc->$mlTgt"
+        return activeTranslators.getOrPut(key) {
+            val options = TranslatorOptions.Builder()
+                .setSourceLanguage(mlSrc)
+                .setTargetLanguage(mlTgt)
+                .build()
+            Translation.getClient(options)
+        }
+    }
 
     private suspend fun tryTranslateWithMlKitOnDevice(
         text: String,
@@ -357,48 +445,31 @@ class OfflineNeuralTranslationEngine @Inject constructor(
         return try {
             val mlSrc = toMlKitLanguage(sourceLang) ?: return null to "язык $sourceLang не поддерживается ML Kit"
             val mlTgt = toMlKitLanguage(targetLang) ?: return null to "язык $targetLang не поддерживается ML Kit"
+
+            // CRITICAL FIX: Only check non-English models! English is ML Kit's built-in pivot base.
             val manager = RemoteModelManager.getInstance()
-            val srcReady = manager.isModelDownloaded(TranslateRemoteModel.Builder(mlSrc).build()).await()
-            val tgtReady = manager.isModelDownloaded(TranslateRemoteModel.Builder(mlTgt).build()).await()
-
-            if (!srcReady || !tgtReady) {
-                val missing = buildList {
-                    if (!srcReady) add(sourceLang.uppercase())
-                    if (!tgtReady) add(targetLang.uppercase())
-                }.joinToString(", ")
-                // Kick off non-blocking background download so future calls work offline
-                triggerMlKitBackgroundDownload(sourceLang, targetLang)
-                return null to "офлайн-модель ML Kit ($missing) ещё не скачана"
-            }
-
-            val options = TranslatorOptions.Builder()
-                .setSourceLanguage(mlSrc)
-                .setTargetLanguage(mlTgt)
-                .build()
-            val translator = Translation.getClient(options)
-            try {
-                val paragraphs = text.split("\n")
-                val translatedParagraphs = paragraphs.map { p ->
-                    if (p.isBlank()) "" else translator.translate(p).await()
+            val requiredRemoteModels = listOf(mlSrc, mlTgt).filter { it != TranslateLanguage.ENGLISH }.distinct()
+            val missingLangs = mutableListOf<String>()
+            for (lang in requiredRemoteModels) {
+                val downloaded = manager.isModelDownloaded(TranslateRemoteModel.Builder(lang).build()).await()
+                if (!downloaded) {
+                    missingLangs.add(lang.uppercase())
                 }
-                translatedParagraphs.joinToString("\n") to null
-            } finally {
-                translator.close()
             }
+
+            if (missingLangs.isNotEmpty()) {
+                return null to "офлайн-модель ML Kit (${missingLangs.joinToString(", ")}) не скачана"
+            }
+
+            val translator = getOrCreateTranslator(mlSrc, mlTgt)
+            val paragraphs = text.split("\n")
+            val translatedParagraphs = paragraphs.map { p ->
+                if (p.isBlank()) "" else translator.translate(p).await()
+            }
+            translatedParagraphs.joinToString("\n") to null
         } catch (e: Throwable) {
             SafeLogger.w("MLKitOffline", "ML Kit on-device translate error: ${e.message}")
             null to "ML Kit: ${e.localizedMessage ?: e.javaClass.simpleName}"
-        }
-    }
-
-    private fun triggerMlKitBackgroundDownload(sourceLang: String, targetLang: String) {
-        runCatching {
-            val mlSrc = toMlKitLanguage(sourceLang) ?: return
-            val mlTgt = toMlKitLanguage(targetLang) ?: return
-            val manager = RemoteModelManager.getInstance()
-            val conditions = DownloadConditions.Builder().build()
-            manager.download(TranslateRemoteModel.Builder(mlSrc).build(), conditions)
-            manager.download(TranslateRemoteModel.Builder(mlTgt).build(), conditions)
         }
     }
 
@@ -480,7 +551,7 @@ class OfflineNeuralTranslationEngine @Inject constructor(
             val url = "https://api.mymemory.translated.net/get?q=$encoded&langpair=$sourceLang|$targetLang"
             val req = Request.Builder()
                 .url(url)
-                .header("User-Agent", "TechSpeechTranslator/3.0")
+                .header("User-Agent", "TechSpeechTranslator/4.0")
                 .get()
                 .build()
             httpClient.newCall(req).execute().use { resp ->
@@ -516,9 +587,7 @@ class PivotTranslationEngine @Inject constructor(
         backend: ComputeBackend,
         cpuThreads: Int
     ) {
-        val pivot = Language.ENGLISH
-        directEngine.loadPair(LanguagePair(pair.source, pivot), modelDir, profile, backend, cpuThreads)
-        directEngine.loadPair(LanguagePair(pivot, pair.target), modelDir, profile, backend, cpuThreads)
+        directEngine.loadPair(pair, modelDir, profile, backend, cpuThreads)
     }
 
     override suspend fun translate(
