@@ -6,7 +6,10 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import com.offline.translate.core.common.SafeLogger
+import com.offline.translate.core.model.AudioInputRoute
 import com.offline.translate.core.model.SpeechRecognitionEvent
+import com.offline.translate.engine.audio.AcousticEchoDuckingController
+import com.offline.translate.engine.audio.AudioRoutingController
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -27,6 +30,7 @@ import org.vosk.Model
 import org.vosk.Recognizer
 import java.io.File
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import java.util.zip.ZipInputStream
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -53,14 +57,23 @@ data class VoskModelInfo(
 
 /**
  * 100% On-Device Offline Streaming Speech Recognition powered by Vosk (`com.alphacephei:vosk-android`, Apache-2.0).
- * Works completely without Google Play Services or Internet (even in Airplane Mode) for RU, EN, and TR!
+ *
+ * Features in v5.0.0:
+ * - Continuous "Translate Everything" loop (`continuousMode = true`): never stops between sentences!
+ * - Parallel Offline Auto-LID: loads up to 2 Vosk models simultaneously (~200 MB RAM) and scores every spoken
+ *   phrase across both languages via `VoskAutoLidScorer` word-level confidence (`setWords(true)`).
+ * - Hardware Input Routing via `AudioRoutingController` (Bluetooth/Wired Headset Mic vs Phone Mic vs Auto).
+ * - Acoustic Echo Ducking via `AcousticEchoDuckingController` (full duplex in headphones, anti-echo on loudspeaker).
  */
 @Singleton
 class VoskOfflineAsrManager @Inject constructor(
-    @ApplicationContext private val context: Context
+    @ApplicationContext private val context: Context,
+    private val audioRoutingController: AudioRoutingController,
+    private val echoDuckingController: AcousticEchoDuckingController
 ) {
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val json = Json { ignoreUnknownKeys = true }
+    private val segmentCounter = AtomicLong(5000L)
 
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -75,8 +88,8 @@ class VoskOfflineAsrManager @Inject constructor(
     private val _modelsState = MutableStateFlow(buildInitialCatalog())
     val modelsState: StateFlow<Map<String, VoskModelInfo>> = _modelsState.asStateFlow()
 
-    private var loadedModelLang: String? = null
-    private var loadedModel: Model? = null
+    // 2-slot LRU pool (keeps max 2 small Vosk models = ~200 MB RAM for parallel Auto-LID)
+    private val loadedModels = LinkedHashMap<String, Model>(3, 0.75f, true)
     private var captureJob: Job? = null
     private val agreementPolicy = LocalAgreementPolicy()
 
@@ -106,6 +119,9 @@ class VoskOfflineAsrManager @Inject constructor(
             )
     }
 
+    fun getInstalledLanguages(): List<String> =
+        listOf("ru", "en", "tr").filter { isModelInstalled(it) }
+
     private fun modelDirFor(languageCode: String): File =
         File(modelsRoot, languageCode.lowercase())
 
@@ -128,7 +144,7 @@ class VoskOfflineAsrManager @Inject constructor(
         runCatching {
             val req = Request.Builder()
                 .url(info.downloadUrl)
-                .header("User-Agent", "TechSpeechTranslator/4.0")
+                .header("User-Agent", "TechSpeechTranslator/5.0")
                 .get()
                 .build()
 
@@ -179,14 +195,11 @@ class VoskOfflineAsrManager @Inject constructor(
                 }
             }
 
-            // Vosk archives contain a single top-level folder (e.g. vosk-model-small-ru-0.22/)
             val subDirs = stagingDir.listFiles()?.filter { it.isDirectory }.orEmpty()
             val actualModelRoot = if (subDirs.size == 1) subDirs.first() else stagingDir
 
             val finalDir = modelDirFor(code)
-            if (loadedModelLang == code) {
-                unloadModel()
-            }
+            unloadSingleModel(code)
             if (finalDir.exists()) finalDir.deleteRecursively()
             check(actualModelRoot.renameTo(finalDir)) { "Не удалось установить папку модели Vosk" }
             stagingDir.deleteRecursively()
@@ -208,31 +221,47 @@ class VoskOfflineAsrManager @Inject constructor(
 
     suspend fun deleteModel(languageCode: String) = withContext(Dispatchers.IO) {
         val code = languageCode.lowercase()
-        if (loadedModelLang == code) {
-            unloadModel()
-        }
+        unloadSingleModel(code)
         modelDirFor(code).deleteRecursively()
         refreshInstalledStatus()
     }
 
+    /**
+     * Starts offline Vosk streaming recognition (single-utterance OR continuous "Translate Everything" mode)
+     * across 1 or 2 parallel languages (for automatic offline language identification).
+     */
     @SuppressLint("MissingPermission")
     fun startOfflineRecognition(
-        languageCode: String,
-        segmentId: Long,
+        candidateLanguages: List<String>,
+        inputRoute: AudioInputRoute = AudioInputRoute.AUTO,
+        continuousMode: Boolean = false,
+        initialSegmentId: Long = segmentCounter.incrementAndGet(),
         onEvent: suspend (SpeechRecognitionEvent) -> Unit
     ): Boolean {
-        val code = languageCode.lowercase()
-        if (!isModelInstalled(code)) return false
+        val installedCandidates = candidateLanguages
+            .map { it.lowercase() }
+            .distinct()
+            .filter { isModelInstalled(it) }
+            .take(2) // Max 2 concurrent models (~200 MB RAM) for fast Auto-LID on mid-range phones
+
+        if (installedCandidates.isEmpty()) return false
 
         stopOfflineRecognition()
         agreementPolicy.reset()
 
         captureJob = ioScope.launch {
             var audioRecord: AudioRecord? = null
-            var recognizer: Recognizer? = null
+            val activeRecognizers = linkedMapOf<String, Recognizer>()
+            var currentSegId = initialSegmentId
+
             try {
-                val model = ensureModelLoaded(code)
-                recognizer = Recognizer(model, SAMPLE_RATE_HZ.toFloat())
+                for (langCode in installedCandidates) {
+                    val model = ensureModelLoaded(langCode)
+                    val rec = Recognizer(model, SAMPLE_RATE_HZ.toFloat()).apply {
+                        setWords(true) // Enables per-word confidence scoring for Parallel Offline Auto-LID
+                    }
+                    activeRecognizers[langCode] = rec
+                }
 
                 val minBuf = AudioRecord.getMinBufferSize(
                     SAMPLE_RATE_HZ,
@@ -251,8 +280,8 @@ class VoskOfflineAsrManager @Inject constructor(
                     record.release()
                     onEvent(
                         SpeechRecognitionEvent(
-                            segmentId = segmentId,
-                            languageCode = code,
+                            segmentId = currentSegId,
+                            languageCode = installedCandidates.first(),
                             confirmedText = "",
                             unstableTailText = "",
                             isFinal = true,
@@ -262,53 +291,100 @@ class VoskOfflineAsrManager @Inject constructor(
                     return@launch
                 }
 
+                // Apply explicit Microphone routing (Bluetooth Headset vs Phone Built-In Mic vs Auto)
+                audioRoutingController.applyInputRoutingForRecord(record, inputRoute)
+
                 audioRecord = record
                 record.startRecording()
 
                 val buffer = ShortArray(2400) // 150 ms chunks at 16 kHz
                 val byteBuf = ByteArray(buffer.size * 2)
-                var lastPartial = ""
-                val startMs = System.currentTimeMillis()
+                var lastPartialText = ""
+                var phraseStartMs = System.currentTimeMillis()
+                var wasEchoGated = false
 
                 while (isActive) {
                     val readSamples = record.read(buffer, 0, buffer.size)
                     if (readSamples <= 0) continue
 
+                    // Anti-echo ducking: when TTS plays via phone loudspeaker, gate mic frames + 250ms reverb guard.
+                    // When TTS plays into Bluetooth/Wired headphones, full duplex stays 100% open!
+                    val isHeadsetOut = audioRoutingController.isOutputRoutedToHeadset()
+                    if (echoDuckingController.shouldGateMicrophoneFrame(isHeadsetActive = isHeadsetOut)) {
+                        if (!wasEchoGated) {
+                            wasEchoGated = true
+                            activeRecognizers.values.forEach { it.reset() }
+                            lastPartialText = ""
+                        }
+                        continue
+                    } else if (wasEchoGated) {
+                        wasEchoGated = false
+                        phraseStartMs = System.currentTimeMillis()
+                    }
+
                     val rmsDb = computeRmsDb(buffer, readSamples)
-                    // Little-endian PCM16 conversion for Vosk JNI
                     for (i in 0 until readSamples) {
                         val s = buffer[i].toInt()
                         byteBuf[i * 2] = (s and 0xFF).toByte()
                         byteBuf[i * 2 + 1] = ((s shr 8) and 0xFF).toByte()
                     }
 
-                    val isEndOfPhrase = recognizer.acceptWaveForm(byteBuf, readSamples * 2)
-                    if (isEndOfPhrase) {
-                        val finalText = extractJsonField(recognizer.result, "text")
-                        if (finalText.isNotBlank()) {
-                            val split = agreementPolicy.update(finalText, isFinal = true)
+                    var anyEndOfPhrase = false
+                    for ((_, rec) in activeRecognizers) {
+                        if (rec.acceptWaveForm(byteBuf, readSamples * 2)) {
+                            anyEndOfPhrase = true
+                        }
+                    }
+
+                    if (anyEndOfPhrase) {
+                        val hypotheses = activeRecognizers.map { (lang, rec) ->
+                            // Read final/result from every parallel recognizer and reset them in sync
+                            val rawJson = rec.result.takeIf { !it.isNullOrBlank() && extractJsonField(it, "text").isNotBlank() }
+                                ?: rec.finalResult
+                            VoskAutoLidScorer.parseHypothesis(lang, rawJson)
+                        }
+                        val winner = VoskAutoLidScorer.pickBestCandidate(hypotheses)
+                        if (winner != null && winner.text.isNotBlank()) {
+                            val split = agreementPolicy.update(winner.text, isFinal = true)
                             onEvent(
                                 SpeechRecognitionEvent(
-                                    segmentId = segmentId,
-                                    languageCode = code,
+                                    segmentId = currentSegId,
+                                    languageCode = winner.languageCode,
                                     confirmedText = split.confirmedText,
                                     unstableTailText = "",
                                     isFinal = true,
                                     audioRmsDb = -58f,
-                                    processingLatencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+                                    processingLatencyMs = (System.currentTimeMillis() - phraseStartMs).coerceAtLeast(1L)
                                 )
                             )
-                            break
+                            lastPartialText = ""
+                            if (!continuousMode) {
+                                break
+                            }
+                            // Prepare seamlessly for the next spoken phrase in Continuous Mode!
+                            currentSegId = segmentCounter.incrementAndGet()
+                            phraseStartMs = System.currentTimeMillis()
+                            agreementPolicy.reset()
+                            activeRecognizers.values.forEach { it.reset() }
                         }
                     } else {
-                        val partial = extractJsonField(recognizer.partialResult, "partial")
-                        if (partial.isNotBlank() && partial != lastPartial) {
-                            lastPartial = partial
-                            val split = agreementPolicy.update(partial, isFinal = false)
+                        // Show live streaming partial text from the recognizer producing the richest partial hypothesis
+                        var bestPartialLang = installedCandidates.first()
+                        var bestPartial = ""
+                        for ((lang, rec) in activeRecognizers) {
+                            val p = extractJsonField(rec.partialResult, "partial")
+                            if (p.length > bestPartial.length) {
+                                bestPartial = p
+                                bestPartialLang = lang
+                            }
+                        }
+                        if (bestPartial.isNotBlank() && bestPartial != lastPartialText) {
+                            lastPartialText = bestPartial
+                            val split = agreementPolicy.update(bestPartial, isFinal = false)
                             onEvent(
                                 SpeechRecognitionEvent(
-                                    segmentId = segmentId,
-                                    languageCode = code,
+                                    segmentId = currentSegId,
+                                    languageCode = bestPartialLang,
                                     confirmedText = split.confirmedText,
                                     unstableTailText = split.unstableTailText,
                                     isFinal = false,
@@ -320,15 +396,18 @@ class VoskOfflineAsrManager @Inject constructor(
                     }
                 }
 
-                // If stopped manually while speaking, emit final recognized text
-                if (!isActive && recognizer != null) {
-                    val tailText = extractJsonField(recognizer.finalResult, "text").ifBlank { lastPartial }
-                    if (tailText.isNotBlank()) {
-                        val split = agreementPolicy.update(tailText, isFinal = true)
+                // Emit any remaining spoken phrase if user tapped Stop mid-sentence
+                if (!isActive && activeRecognizers.isNotEmpty() && lastPartialText.isNotBlank()) {
+                    val tailHyps = activeRecognizers.map { (lang, rec) ->
+                        VoskAutoLidScorer.parseHypothesis(lang, rec.finalResult)
+                    }
+                    val tailWinner = VoskAutoLidScorer.pickBestCandidate(tailHyps)
+                    if (tailWinner != null && tailWinner.text.isNotBlank()) {
+                        val split = agreementPolicy.update(tailWinner.text, isFinal = true)
                         onEvent(
                             SpeechRecognitionEvent(
-                                segmentId = segmentId,
-                                languageCode = code,
+                                segmentId = currentSegId,
+                                languageCode = tailWinner.languageCode,
                                 confirmedText = split.confirmedText,
                                 unstableTailText = "",
                                 isFinal = true,
@@ -342,8 +421,8 @@ class VoskOfflineAsrManager @Inject constructor(
                 SafeLogger.w("VoskOfflineASR", "Offline ASR error: ${e.message}")
                 onEvent(
                     SpeechRecognitionEvent(
-                        segmentId = segmentId,
-                        languageCode = code,
+                        segmentId = currentSegId,
+                        languageCode = installedCandidates.first(),
                         confirmedText = "",
                         unstableTailText = "",
                         isFinal = true,
@@ -353,7 +432,8 @@ class VoskOfflineAsrManager @Inject constructor(
             } finally {
                 runCatching { audioRecord?.stop() }
                 runCatching { audioRecord?.release() }
-                runCatching { recognizer?.close() }
+                activeRecognizers.values.forEach { runCatching { it.close() } }
+                audioRoutingController.releaseSessionRouting()
             }
         }
         return true
@@ -366,20 +446,26 @@ class VoskOfflineAsrManager @Inject constructor(
 
     @Synchronized
     private fun ensureModelLoaded(code: String): Model {
-        val current = loadedModel
-        if (current != null && loadedModelLang == code) return current
-        unloadModel()
+        loadedModels[code]?.let { return it }
+        // Evict oldest model if already holding 2 models to stay strictly within RAM budget (< 1.5 GB)
+        while (loadedModels.size >= 2) {
+            val oldestKey = loadedModels.keys.first()
+            unloadSingleModel(oldestKey)
+        }
         val newModel = Model(modelDirFor(code).absolutePath)
-        loadedModel = newModel
-        loadedModelLang = code
+        loadedModels[code] = newModel
         return newModel
     }
 
     @Synchronized
+    private fun unloadSingleModel(code: String) {
+        loadedModels.remove(code)?.let { runCatching { it.close() } }
+    }
+
+    @Synchronized
     fun unloadModel() {
-        runCatching { loadedModel?.close() }
-        loadedModel = null
-        loadedModelLang = null
+        loadedModels.values.forEach { runCatching { it.close() } }
+        loadedModels.clear()
     }
 
     private fun extractJsonField(rawJson: String?, key: String): String {

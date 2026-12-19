@@ -7,6 +7,9 @@ import com.offline.translate.core.database.TranslationHistoryEntity
 import com.offline.translate.core.datastore.AppSettingsDataStore
 import com.offline.translate.core.datastore.UserSettings
 import com.offline.translate.core.model.AppliedTermMatch
+import com.offline.translate.core.model.AudioDeviceStatus
+import com.offline.translate.core.model.AudioInputRoute
+import com.offline.translate.core.model.AudioOutputRoute
 import com.offline.translate.core.model.Language
 import com.offline.translate.core.model.LanguagePair
 import com.offline.translate.core.model.QualityProfile
@@ -21,6 +24,8 @@ import com.offline.translate.engine.api.ThermalMonitor
 import com.offline.translate.engine.api.VadEngine
 import com.offline.translate.engine.asr.AndroidSystemAsrEngine
 import com.offline.translate.engine.asr.MockAsrEngine
+import com.offline.translate.engine.audio.AudioRoutingController
+import com.offline.translate.engine.tts.PiperNeuralTtsEngine
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -32,6 +37,14 @@ import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import javax.inject.Inject
+
+data class ContinuousFeedItem(
+    val id: Long,
+    val directionLabel: String,
+    val sourceText: String,
+    val translatedText: String,
+    val latencyMs: Long
+)
 
 data class LiveTranslationUiState(
     val pair: LanguagePair = LanguagePair(Language.RUSSIAN, Language.ENGLISH),
@@ -45,8 +58,13 @@ data class LiveTranslationUiState(
     val inputText: String = "",
     val isTranslating: Boolean = false,
     val isRecording: Boolean = false,
+    val isContinuousMode: Boolean = false,
     val isSpeechDetected: Boolean = false,
     val audioRmsDb: Float = -60f,
+    val audioInputRoute: AudioInputRoute = AudioInputRoute.AUTO,
+    val audioOutputRoute: AudioOutputRoute = AudioOutputRoute.AUTO,
+    val audioDeviceStatus: AudioDeviceStatus = AudioDeviceStatus(),
+    val continuousFeed: List<ContinuousFeedItem> = emptyList(),
     val sourceConfirmedText: String = "",
     val sourceUnstablePartialText: String = "",
     val translatedConfirmedText: String = "",
@@ -76,6 +94,8 @@ class LiveTranslationViewModel @Inject constructor(
     private val vadEngine: VadEngine,
     private val realAsrEngine: AndroidSystemAsrEngine,
     private val mockAsrEngine: MockAsrEngine,
+    private val audioRoutingController: AudioRoutingController,
+    private val piperTtsEngine: PiperNeuralTtsEngine,
     private val historyDao: TranslationHistoryDao
 ) : ViewModel() {
 
@@ -87,21 +107,25 @@ class LiveTranslationViewModel @Inject constructor(
         settingsDataStore.settingsFlow,
         _sessionState,
         packManager.availableLanguages,
-        thermalMonitor.thermalLevel,
+        audioRoutingController.deviceStatus,
         engineRegistry.estimatedMemoryUsageMb
-    ) { settings: UserSettings, session: LiveTranslationUiState, langs: List<Language>, thermal: ThermalLevel, ramMb: Int ->
+    ) { settings: UserSettings, session: LiveTranslationUiState, langs: List<Language>, audioDev: AudioDeviceStatus, ramMb: Int ->
         val pair = settings.activePair
         val domain = TechnicalDomain.byId(settings.defaultDomainId)
+        audioRoutingController.updateRoutePreferences(settings.audioInputRoute, settings.audioOutputRoute)
         session.copy(
             pair = pair,
             availableLanguages = langs,
             selectedDomain = domain,
             qualityProfile = settings.qualityProfile,
             effectiveProfile = thermalMonitor.effectiveProfile(settings.qualityProfile),
-            thermalLevel = thermal,
+            thermalLevel = thermalMonitor.thermalLevel.value,
             estimatedRamMb = ramMb,
             ttsEnabled = settings.ttsEnabled,
             ttsSpeechRate = settings.ttsSpeechRate,
+            audioInputRoute = settings.audioInputRoute,
+            audioOutputRoute = settings.audioOutputRoute,
+            audioDeviceStatus = audioDev,
             devMockMode = settings.devMockMode
         )
     }.stateIn(
@@ -113,9 +137,12 @@ class LiveTranslationViewModel @Inject constructor(
     init {
         viewModelScope.launch {
             merge(realAsrEngine.events, mockAsrEngine.events).collect { speechEvent ->
+                val continuous = _sessionState.value.isContinuousMode
+
                 if (speechEvent.errorMessage != null && speechEvent.fullText.isBlank()) {
                     _sessionState.value = _sessionState.value.copy(
                         isRecording = false,
+                        isContinuousMode = false,
                         isSpeechDetected = false,
                         isTranslating = false,
                         audioRmsDb = -60f,
@@ -126,27 +153,37 @@ class LiveTranslationViewModel @Inject constructor(
                 }
 
                 val current = uiState.value
+                // In Continuous "Translate Everything" mode, automatically route spoken language -> opposite language!
+                val effectivePair = resolveContinuousPair(
+                    configuredPair = current.pair,
+                    spokenLanguageCode = speechEvent.languageCode,
+                    isContinuous = continuous
+                )
+
                 _sessionState.value = _sessionState.value.copy(
                     inputText = speechEvent.fullText,
                     sourceConfirmedText = speechEvent.confirmedText,
                     sourceUnstablePartialText = speechEvent.unstableTailText,
                     audioRmsDb = speechEvent.audioRmsDb,
-                    isSpeechDetected = !speechEvent.isFinal,
-                    isRecording = !speechEvent.isFinal,
+                    isSpeechDetected = !speechEvent.isFinal || continuous,
+                    isRecording = continuous || !speechEvent.isFinal,
                     isTranslating = true,
                     errorMessage = null
                 )
 
+                // Always speak translated output in Continuous "Translate Everything" mode (to headset or speaker)
+                val shouldSpeak = continuous || current.ttsEnabled
                 val translated = pipeline.processSpeechEvent(
                     event = speechEvent,
-                    pair = current.pair,
+                    pair = effectivePair,
                     domainId = current.selectedDomain.id,
                     requestedProfile = current.qualityProfile,
-                    ttsEnabled = current.ttsEnabled,
+                    ttsEnabled = shouldSpeak,
                     speechRate = current.ttsSpeechRate
                 )
 
                 var savedId: Long? = null
+                var updatedFeed = _sessionState.value.continuousFeed
                 if (translated.isFinal && translated.errorMessage == null && translated.fullTranslatedText.isNotBlank()) {
                     savedId = historyDao.insert(
                         TranslationHistoryEntity(
@@ -160,16 +197,27 @@ class LiveTranslationViewModel @Inject constructor(
                             latencyMs = translated.endToEndLatencyMs
                         )
                     )
+                    if (continuous) {
+                        val item = ContinuousFeedItem(
+                            id = savedId,
+                            directionLabel = "${translated.sourceLanguage.uppercase()} → ${translated.targetLanguage.uppercase()}",
+                            sourceText = translated.normalizedSourceText,
+                            translatedText = translated.fullTranslatedText,
+                            latencyMs = translated.endToEndLatencyMs
+                        )
+                        updatedFeed = (listOf(item) + updatedFeed).take(8)
+                    }
                 }
 
                 _sessionState.value = _sessionState.value.copy(
                     isTranslating = false,
-                    isRecording = !speechEvent.isFinal,
-                    detectedSourceCode = translated.detectedSourceLanguage,
+                    isRecording = continuous || !speechEvent.isFinal,
+                    detectedSourceCode = translated.detectedSourceLanguage ?: speechEvent.languageCode,
                     sourceConfirmedText = translated.normalizedSourceText.takeIf { speechEvent.isFinal } ?: speechEvent.confirmedText,
                     sourceUnstablePartialText = if (speechEvent.isFinal) "" else speechEvent.unstableTailText,
                     translatedConfirmedText = translated.translatedConfirmedText,
                     translatedUnstablePartialText = translated.translatedPreviewTailText,
+                    continuousFeed = updatedFeed,
                     isFinalSegment = translated.isFinal,
                     routingUsed = translated.routingUsed,
                     engineBackendName = translated.engineBackendName,
@@ -181,10 +229,115 @@ class LiveTranslationViewModel @Inject constructor(
                     endToEndLatencyMs = translated.endToEndLatencyMs
                 )
 
-                if (speechEvent.isFinal) {
+                if (speechEvent.isFinal && !continuous) {
                     pipeline.setRecordingState(false)
                 }
             }
+        }
+    }
+
+    private fun resolveContinuousPair(
+        configuredPair: LanguagePair,
+        spokenLanguageCode: String,
+        isContinuous: Boolean
+    ): LanguagePair {
+        if (!isContinuous) return configuredPair
+        val detected = spokenLanguageCode.lowercase()
+        val tgtCode = configuredPair.target.code.lowercase()
+        val srcCode = if (configuredPair.source.isAuto) {
+            if (tgtCode == "ru") "en" else "ru"
+        } else {
+            configuredPair.source.code.lowercase()
+        }
+
+        // Bidirectional continuous Auto-LID:
+        // If user configured RU <-> TR and someone speaks TR -> translate TR -> RU!
+        // If someone speaks RU -> translate RU -> TR!
+        return if (detected == tgtCode && detected != srcCode) {
+            LanguagePair(
+                source = Language.byCodeOrCreate(detected),
+                target = Language.byCodeOrCreate(srcCode)
+            )
+        } else if (detected == srcCode && detected != tgtCode) {
+            LanguagePair(
+                source = Language.byCodeOrCreate(detected),
+                target = Language.byCodeOrCreate(tgtCode)
+            )
+        } else {
+            LanguagePair(
+                source = Language.AUTO,
+                target = configuredPair.target
+            )
+        }
+    }
+
+    /**
+     * Toggles the flagship Continuous Simultaneous Interpreter Mode ("Переводи всё"):
+     * continuously listens via chosen Microphone (Headset / Phone / Auto), auto-detects spoken language
+     * across both languages of the active pair, translates offline, and speaks continuously into Headset or Speaker!
+     */
+    fun toggleContinuousTranslateAll() {
+        if (_sessionState.value.isContinuousMode) {
+            stopRecording()
+        } else {
+            startContinuousTranslateAll()
+        }
+    }
+
+    fun startContinuousTranslateAll() {
+        if (_sessionState.value.isContinuousMode) return
+        recordingJob?.cancel()
+        _sessionState.value = _sessionState.value.copy(
+            isContinuousMode = true,
+            isRecording = true,
+            isFinalSegment = false,
+            errorMessage = null
+        )
+        pipeline.setRecordingState(true)
+        piperTtsEngine.setContinuousQueueMode(true)
+
+        recordingJob = viewModelScope.launch {
+            val settings = settingsDataStore.settingsFlow.first()
+            audioRoutingController.updateRoutePreferences(settings.audioInputRoute, settings.audioOutputRoute)
+            engineRegistry.setDevMockMode(false)
+            engineRegistry.acquireActivePair(settings.activePair, settings.qualityProfile)
+
+            // Listen to BOTH languages of the active pair simultaneously for Offline Auto-LID.
+            // If source is AUTO, prioritize target + remaining installed offline languages (en, tr, ru).
+            val targetCode = settings.targetLanguageCode.takeIf { it != Language.AUTO_CODE } ?: "en"
+            val candidates = buildList {
+                if (settings.sourceLanguageCode != Language.AUTO_CODE) {
+                    add(settings.sourceLanguageCode)
+                }
+                add(targetCode)
+                addAll(listOf("en", "tr", "ru"))
+            }.distinct()
+            realAsrEngine.startContinuousStream(
+                candidateLanguages = candidates,
+                inputRoute = settings.audioInputRoute
+            )
+        }
+    }
+
+    fun setAudioInputRoute(route: AudioInputRoute) {
+        viewModelScope.launch {
+            settingsDataStore.setAudioInputRoute(route)
+            val s = settingsDataStore.settingsFlow.first()
+            audioRoutingController.updateRoutePreferences(route, s.audioOutputRoute)
+            // If continuous translation is active, seamlessly re-bind microphone to the newly selected source!
+            if (_sessionState.value.isContinuousMode) {
+                stopRecording()
+                startContinuousTranslateAll()
+            }
+        }
+    }
+
+    fun setAudioOutputRoute(route: AudioOutputRoute) {
+        viewModelScope.launch {
+            settingsDataStore.setAudioOutputRoute(route)
+            val s = settingsDataStore.settingsFlow.first()
+            audioRoutingController.updateRoutePreferences(s.audioInputRoute, route)
+            audioRoutingController.applyOutputRoutingForTts(route)
         }
     }
 
@@ -203,6 +356,7 @@ class LiveTranslationViewModel @Inject constructor(
             sourceUnstablePartialText = "",
             translatedConfirmedText = "",
             translatedUnstablePartialText = "",
+            continuousFeed = emptyList(),
             errorMessage = null,
             appliedTerms = emptyList(),
             preservedTokens = emptyList(),
@@ -212,15 +366,12 @@ class LiveTranslationViewModel @Inject constructor(
         )
     }
 
-    /**
-     * Translates typed or pasted text with duplicate-click protection (`isTranslating` guard).
-     */
     fun translateCurrentText() {
         if (_sessionState.value.isTranslating) return
         val rawText = _sessionState.value.inputText.trim()
         if (rawText.isEmpty()) {
             _sessionState.value = _sessionState.value.copy(
-                errorMessage = "Поле ввода пустое. Введите текст или нажмите на микрофон."
+                errorMessage = "Поле ввода пустое. Введите текст или нажмите «Переводи всё»."
             )
             return
         }
@@ -289,6 +440,7 @@ class LiveTranslationViewModel @Inject constructor(
         if (text.isEmpty()) return
         viewModelScope.launch {
             val s = settingsDataStore.settingsFlow.first()
+            audioRoutingController.updateRoutePreferences(s.audioInputRoute, s.audioOutputRoute)
             val bundle = engineRegistry.acquireActivePair(s.activePair, s.qualityProfile)
             bundle.ttsEngine.speak(text, s.targetLanguageCode, s.ttsSpeechRate)
         }
@@ -306,6 +458,7 @@ class LiveTranslationViewModel @Inject constructor(
     fun onMicrophonePermissionDenied() {
         _sessionState.value = _sessionState.value.copy(
             isRecording = false,
+            isContinuousMode = false,
             errorMessage = "Доступ к микрофону отклонён. Разрешите доступ к микрофону для голосового перевода."
         )
     }
@@ -322,13 +475,16 @@ class LiveTranslationViewModel @Inject constructor(
         if (_sessionState.value.isRecording) return
         _sessionState.value = _sessionState.value.copy(
             isRecording = true,
+            isContinuousMode = false,
             isFinalSegment = false,
             errorMessage = null
         )
         pipeline.setRecordingState(true)
+        piperTtsEngine.setContinuousQueueMode(false)
         recordingJob?.cancel()
         recordingJob = viewModelScope.launch {
             val settings = settingsDataStore.settingsFlow.first()
+            audioRoutingController.updateRoutePreferences(settings.audioInputRoute, settings.audioOutputRoute)
             engineRegistry.setDevMockMode(settings.devMockMode)
             val bundle = engineRegistry.acquireActivePair(settings.activePair, settings.qualityProfile)
             val langForSpeech = if (settings.autoDetectSource) settings.sourceLanguageCode else settings.activePair.source.code
@@ -344,6 +500,7 @@ class LiveTranslationViewModel @Inject constructor(
 
     fun stopRecording() {
         recordingJob?.cancel()
+        piperTtsEngine.setContinuousQueueMode(false)
         viewModelScope.launch {
             val settings = settingsDataStore.settingsFlow.first()
             if (settings.devMockMode) {
@@ -352,8 +509,10 @@ class LiveTranslationViewModel @Inject constructor(
                 realAsrEngine.finishStream()
             }
             vadEngine.reset()
+            audioRoutingController.releaseSessionRouting()
             _sessionState.value = _sessionState.value.copy(
                 isRecording = false,
+                isContinuousMode = false,
                 isSpeechDetected = false,
                 audioRmsDb = -60f
             )

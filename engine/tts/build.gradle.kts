@@ -25,6 +25,7 @@ android {
 dependencies {
     api(project(":engine:api"))
     implementation(project(":core:common"))
+    implementation(project(":engine:audio"))
     implementation(libs.androidx.core.ktx)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.hilt.android)

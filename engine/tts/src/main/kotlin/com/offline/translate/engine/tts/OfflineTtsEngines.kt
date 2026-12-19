@@ -1,11 +1,15 @@
 package com.offline.translate.engine.tts
 
 import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioManager
 import android.os.Bundle
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import com.offline.translate.core.common.SafeLogger
 import com.offline.translate.engine.api.TtsEngine
+import com.offline.translate.engine.audio.AcousticEchoDuckingController
+import com.offline.translate.engine.audio.AudioRoutingController
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -46,11 +50,15 @@ class MockTtsEngine @Inject constructor() : TtsEngine {
 }
 
 /**
- * Android System Offline TTS engine enforcing local embedded synthesis (`KEY_FEATURE_NETWORK_SYNTHESIS = false`).
+ * Android System Offline TTS engine enforcing local embedded synthesis (`KEY_FEATURE_NETWORK_SYNTHESIS = false`),
+ * Bluetooth Headset / Loudspeaker output routing via `AudioRoutingController`,
+ * and automatic Echo Ducking notification via `AcousticEchoDuckingController`.
  */
 @Singleton
 class SystemOfflineTtsEngine @Inject constructor(
-    @ApplicationContext private val context: Context
+    @ApplicationContext private val context: Context,
+    private val audioRoutingController: AudioRoutingController,
+    private val echoDuckingController: AcousticEchoDuckingController
 ) : TtsEngine {
 
     override val engineId: String = "android_system_offline_tts"
@@ -60,6 +68,9 @@ class SystemOfflineTtsEngine @Inject constructor(
 
     private var tts: TextToSpeech? = null
     private var isReady: Boolean = false
+
+    @Volatile
+    var queueAddMode: Boolean = false
 
     override suspend fun initialize(languageCode: String, voiceModelDir: File?): Boolean {
         if (tts == null) {
@@ -72,15 +83,18 @@ class SystemOfflineTtsEngine @Inject constructor(
                 setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {
                         _isSpeaking.value = true
+                        echoDuckingController.onTtsSpeakingChanged(true)
                     }
 
                     override fun onDone(utteranceId: String?) {
                         _isSpeaking.value = false
+                        echoDuckingController.onTtsSpeakingChanged(false)
                     }
 
                     @Deprecated("Deprecated in Java")
                     override fun onError(utteranceId: String?) {
                         _isSpeaking.value = false
+                        echoDuckingController.onTtsSpeakingChanged(false)
                     }
                 })
             }
@@ -93,7 +107,6 @@ class SystemOfflineTtsEngine @Inject constructor(
     private fun configureLocale(languageCode: String) {
         val locale = Locale.forLanguageTag(languageCode)
         tts?.language = locale
-        // Select an embedded (offline) voice if available on the device
         val offlineVoice = tts?.voices?.firstOrNull { voice ->
             voice.locale.language.equals(locale.language, ignoreCase = true) &&
                 !voice.isNetworkConnectionRequired
@@ -109,18 +122,35 @@ class SystemOfflineTtsEngine @Inject constructor(
             initialize(languageCode, null)
         }
         configureLocale(languageCode)
+        audioRoutingController.applyOutputRoutingForTts()
+
+        // Match AudioAttributes to active Bluetooth SCO communication mode vs normal Media/A2DP/Speaker mode
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        val inCommMode = am?.mode == AudioManager.MODE_IN_COMMUNICATION
+        val attrs = AudioAttributes.Builder()
+            .setUsage(if (inCommMode) AudioAttributes.USAGE_VOICE_COMMUNICATION else AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+            .build()
+        tts?.setAudioAttributes(attrs)
         tts?.setSpeechRate(speechRate.coerceIn(0.5f, 2.0f))
+
         val params = Bundle().apply {
-            // Strictly forbid network synthesis fallback
             putString(TextToSpeech.Engine.KEY_FEATURE_NETWORK_SYNTHESIS, "false")
+            if (inCommMode) {
+                putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_VOICE_CALL)
+            } else {
+                putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_MUSIC)
+            }
         }
+        val queueMode = if (queueAddMode) TextToSpeech.QUEUE_ADD else TextToSpeech.QUEUE_FLUSH
         val utteranceId = UUID.randomUUID().toString()
-        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
+        tts?.speak(text, queueMode, params, utteranceId)
     }
 
     override suspend fun stop() {
         tts?.stop()
         _isSpeaking.value = false
+        echoDuckingController.onTtsSpeakingChanged(false)
     }
 
     override suspend fun release() {
@@ -129,12 +159,12 @@ class SystemOfflineTtsEngine @Inject constructor(
         tts = null
         isReady = false
         _isSpeaking.value = false
+        echoDuckingController.onTtsSpeakingChanged(false)
     }
 }
 
 /**
- * Embedded Piper VITS ONNX offline TTS engine (via sherpa-onnx / ONNX Runtime int8).
- * Falls back to SystemOfflineTtsEngine when native Piper voice files are not yet extracted.
+ * Embedded Piper VITS ONNX offline TTS engine with seamless fallback to `SystemOfflineTtsEngine`.
  */
 @Singleton
 class PiperNeuralTtsEngine @Inject constructor(
@@ -146,9 +176,13 @@ class PiperNeuralTtsEngine @Inject constructor(
 
     private var activeVoiceFile: File? = null
 
+    fun setContinuousQueueMode(enabled: Boolean) {
+        systemFallback.queueAddMode = enabled
+    }
+
     override suspend fun initialize(languageCode: String, voiceModelDir: File?): Boolean {
         activeVoiceFile = voiceModelDir?.resolve("model.onnx")?.takeIf { it.exists() }
-        SafeLogger.d("PiperTTS", "Initialized Piper VITS for lang=$languageCode (hasModelFile=${activeVoiceFile != null})")
+        SafeLogger.d("PiperTTS", "Initialized offline TTS for lang=$languageCode (hasPiperFile=${activeVoiceFile != null})")
         return systemFallback.initialize(languageCode, voiceModelDir)
     }
 

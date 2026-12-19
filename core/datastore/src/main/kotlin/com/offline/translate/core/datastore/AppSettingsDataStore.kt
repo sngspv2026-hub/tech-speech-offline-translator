@@ -8,6 +8,8 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.offline.translate.core.model.AudioInputRoute
+import com.offline.translate.core.model.AudioOutputRoute
 import com.offline.translate.core.model.HardwareBenchmarkResult
 import com.offline.translate.core.model.Language
 import com.offline.translate.core.model.LanguagePair
@@ -40,6 +42,8 @@ data class UserSettings(
     val ttsEnabled: Boolean = true,
     val ttsSpeechRate: Float = 1.0f,
     val ttsEnginePreference: TtsEnginePreference = TtsEnginePreference.ANDROID_SYSTEM_OFFLINE,
+    val audioInputRoute: AudioInputRoute = AudioInputRoute.AUTO,
+    val audioOutputRoute: AudioOutputRoute = AudioOutputRoute.AUTO,
     val themeMode: AppThemeMode = AppThemeMode.SYSTEM,
     val forceOfflineOnly: Boolean = false,
     val devMockMode: Boolean = false,
@@ -70,6 +74,8 @@ class AppSettingsDataStore @Inject constructor(
         val TTS_ENABLED = booleanPreferencesKey("tts_enabled")
         val TTS_SPEECH_RATE = floatPreferencesKey("tts_speech_rate")
         val TTS_ENGINE = stringPreferencesKey("tts_engine")
+        val AUDIO_INPUT_ROUTE = stringPreferencesKey("audio_input_route")
+        val AUDIO_OUTPUT_ROUTE = stringPreferencesKey("audio_output_route")
         val THEME_MODE = stringPreferencesKey("theme_mode")
         val FORCE_OFFLINE_ONLY = booleanPreferencesKey("force_offline_only")
         val DEV_MOCK_MODE = booleanPreferencesKey("dev_mock_mode")
@@ -95,6 +101,12 @@ class AppSettingsDataStore @Inject constructor(
             ttsEnginePreference = prefs[Keys.TTS_ENGINE]?.let {
                 runCatching { TtsEnginePreference.valueOf(it) }.getOrNull()
             } ?: TtsEnginePreference.ANDROID_SYSTEM_OFFLINE,
+            audioInputRoute = prefs[Keys.AUDIO_INPUT_ROUTE]?.let {
+                runCatching { AudioInputRoute.valueOf(it) }.getOrNull()
+            } ?: AudioInputRoute.AUTO,
+            audioOutputRoute = prefs[Keys.AUDIO_OUTPUT_ROUTE]?.let {
+                runCatching { AudioOutputRoute.valueOf(it) }.getOrNull()
+            } ?: AudioOutputRoute.AUTO,
             themeMode = prefs[Keys.THEME_MODE]?.let {
                 runCatching { AppThemeMode.valueOf(it) }.getOrNull()
             } ?: AppThemeMode.SYSTEM,
@@ -165,6 +177,14 @@ class AppSettingsDataStore @Inject constructor(
 
     suspend fun setTtsEnginePreference(pref: TtsEnginePreference) {
         context.dataStore.edit { it[Keys.TTS_ENGINE] = pref.name }
+    }
+
+    suspend fun setAudioInputRoute(route: AudioInputRoute) {
+        context.dataStore.edit { it[Keys.AUDIO_INPUT_ROUTE] = route.name }
+    }
+
+    suspend fun setAudioOutputRoute(route: AudioOutputRoute) {
+        context.dataStore.edit { it[Keys.AUDIO_OUTPUT_ROUTE] = route.name }
     }
 
     suspend fun setThemeMode(mode: AppThemeMode) {

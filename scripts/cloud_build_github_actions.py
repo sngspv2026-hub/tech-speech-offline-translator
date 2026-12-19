@@ -87,7 +87,16 @@ class GitHubApiClient:
                     if "application/json" in resp.headers.get("Content-Type", ""):
                         return json.loads(raw.decode("utf-8"))
                     return raw
-            except urllib.error.HTTPError:
+            except urllib.error.HTTPError as e:
+                err_body = ""
+                try:
+                    err_body = e.read().decode("utf-8", errors="ignore")[:500]
+                except Exception:
+                    pass
+                print(f"[GitHub][HTTP {e.code}] {method} {url} -> {err_body}")
+                if e.code in (400, 500, 502, 503, 504) and attempt < 4:
+                    time.sleep(2 * attempt)
+                    continue
                 raise
             except Exception as e:
                 if attempt == 4:
@@ -160,6 +169,7 @@ def push_project_via_git_data_api(client: GitHubApiClient, owner: str, repo: str
         mode = "100755" if rel_posix == "gradlew" else "100644"
         if remote_blobs.get(rel_posix) == git_blob_sha:
             continue
+        print(f"  [upload] {rel_posix} ({len(raw)} bytes)")
         blob = client.request(
             "POST",
             f"/repos/{owner}/{repo}/git/blobs",
